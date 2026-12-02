@@ -634,7 +634,12 @@ class DepthService:
     def _maybe_persist_intraday(self, d: date) -> None:
         """盘中定期把当前盘口快照写到磁盘 (断电/重启后定版可回退)。"""
         now = time.perf_counter()
-        if now - self._last_intraday_snapshot < INTRADAY_SNAPSHOT_INTERVAL_S:
+        # 0.0 表示尚未写过快照; perf_counter 是开机时长, 新开机的机器上
+        # 可能仍小于间隔, 不能直接相减, 否则首盘快照会被误跳过.
+        if (
+            self._last_intraday_snapshot
+            and now - self._last_intraday_snapshot < INTRADAY_SNAPSHOT_INTERVAL_S
+        ):
             return
         with self._lock:
             cache = dict(self._sealed_cache)
