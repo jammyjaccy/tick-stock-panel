@@ -11,6 +11,7 @@ ProviderRequestError, 同步层按设计丢弃整轮暂存帧, 导致 daily 分�
 from __future__ import annotations
 
 import pytest
+import httpx
 
 from app.plugins.fuyao import client as fc
 
@@ -21,7 +22,9 @@ def _resp(status_code: int, payload: dict | None = None, headers: dict | None = 
 
     r = _R()
     r.status_code = status_code
-    r.headers = headers or {}
+    # v0.4.3 起 _get 由 tivelo_data 基类提供, 它按 httpx.Response 契约读取头
+    # (headers.get("Retry-After")); 真实响应头大小写不敏感, 桩里用 httpx.Headers 保持一致。
+    r.headers = httpx.Headers(headers or {})
     r.json = lambda: payload or {"code": 0, "message": "OK", "data": {"item": []}}
     return r
 
