@@ -227,4 +227,31 @@ describe('DsaAnalysisPage', () => {
     expect(host.querySelector('[data-testid="dsa-trigger-error"]')?.textContent)
       .toContain('backend_not_configured')
   })
+
+  it('allows retrying after a failed DSA task and keeps the DSA error', async () => {
+    vi.spyOn(api, 'dsaAnalyze').mockResolvedValue(
+      envelope(
+        { task_id: 'task-1', status: 'pending' },
+        { path: '/api/v1/analysis/analyze', upstream_status: 202 },
+      ),
+    )
+    vi.spyOn(api, 'dsaTask').mockResolvedValue(
+      envelope(
+        { task_id: 'task-1', status: 'failed', progress: 94, error: 'LLM API Key 未配置' },
+        { path: '/api/v1/analysis/status/task-1' },
+      ),
+    )
+    await render()
+    await queryStock('600519')
+
+    const trigger = host.querySelector('[data-testid="dsa-trigger-analysis"]') as HTMLButtonElement
+    await act(async () => { trigger.click() })
+    await settle()
+
+    expect(host.querySelector('[data-testid="dsa-trigger-error"]')?.textContent)
+      .toContain('LLM API Key 未配置')
+    // 任务结束后应立即允许重试, 不能永久禁用按钮
+    const retry = host.querySelector('[data-testid="dsa-trigger-analysis"]') as HTMLButtonElement
+    expect(retry.disabled).toBe(false)
+  })
 })

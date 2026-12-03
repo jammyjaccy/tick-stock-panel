@@ -451,6 +451,8 @@ export function DsaAnalysisPage() {
       void qc.invalidateQueries({ queryKey: QK.dsaProfile(code, PROFILE_HISTORY_DAYS) })
     } else if (task?.status === 'failed') {
       setTriggerError(`DSA 分析失败: ${task.error || 'DSA 未返回原因'}`)
+      // 结束这次任务, 让用户可以直接重试; 失败原因保留在 triggerError.
+      setAnalyzeTaskId(null)
     }
   }, [analyzeTaskId, task?.status, task?.error, qc, code])
 
