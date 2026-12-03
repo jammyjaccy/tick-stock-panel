@@ -30,6 +30,7 @@ frontend/src/custom/<namespace>/Page.tsx
 | `assistant` | AI 对话助手（扩展机制参考实现） |
 | `market-regime` | 市场环境 |
 | `tivelo` | 引擎研究 |
+| `dsa-analysis` | 个股资讯与 AI 分析 (独立部署的 DSA, 只读代理) |
 | `source-packages` | 数据源页的安装与管理入口 |
 
 页面显示和排序在「设置 → 页面管理 → 菜单与页面」配置。已有导航布局随偏好加载。
