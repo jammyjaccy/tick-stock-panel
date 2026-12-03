@@ -220,6 +220,12 @@ export const QK = {
   sectorRotationIndexDaily:  (symbol: string) => ['sector-rotation-index-daily', symbol] as const,
   // 扩展表 schema 清单 (板块切换的资金流列选择器等)
   extSchemaAll:         ['ext-schema-all'] as const,
+  // DSA 只读分析入口: 全部键带 dsa 前缀, 与 TSP 自有行情/分析缓存隔离
+  dsaStatus:            ['dsa', 'status'] as const,
+  dsaProfile:           (code: string, historyDays: number) => ['dsa', 'profile', code, historyDays] as const,
+  dsaReport:            (id: string | number) => ['dsa', 'report', String(id)] as const,
+  dsaReportNews:        (id: string | number) => ['dsa', 'report-news', String(id)] as const,
+  dsaTask:              (taskId: string) => ['dsa', 'task', taskId] as const,
 } as const
 
 // ===== SSE 应该 invalidate 的 key 前缀列表 =====

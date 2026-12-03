@@ -9,6 +9,7 @@ import type { StockInfoBarLayout } from './stock-info-fields'
 import type { ChartIndicatorDefinition, ChartIndicatorLibrary, IndicatorEvaluation, IndicatorEvaluationRequest, IndicatorImportPreview, IndicatorLibraryResponse, IndicatorPackage } from './custom-chart-indicators'
 import type { EngineCalendarPreset, EngineInputCatalog, EngineJobPlan, EngineJobPreview, EngineJobRecord, EngineJobRequest, EngineResearchReport, EngineScheduleCalendar, EngineScheduleDelivery, EngineScheduleRecord, EngineScheduleRequest, EngineSnapshotSummary } from './engineJobTypes'
 import type { EnginePriceChoice, EnginePriceVariant } from './engineJobTypes'
+import type { DsaAnalysisReport, DsaAnalyzeRequest, DsaEnvelope, DsaNewsList, DsaStatus, DsaStockProfile, DsaTaskAccepted, DsaTaskStatus } from './dsaTypes'
 export type { EngineJobPlan, EngineJobRecord, EngineJobRequest, EngineResearchReport } from './engineJobTypes'
 
 const BASE = ''
@@ -56,6 +57,9 @@ export function friendlyStreamError(message: string | undefined | null): string 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 /** 同步计算型接口 (回测/筛选等) 的放宽超时: 合法耗时可能远超轮询类接口。 */
 const COMPUTE_REQUEST_TIMEOUT_MS = 300_000
+/** DSA 只读代理: 普通读取 40s, 触发分析 90s (DSA 侧 LLM 首包可能较慢)。 */
+const DSA_REQUEST_TIMEOUT_MS = 40_000
+const DSA_ANALYZE_TIMEOUT_MS = 90_000
 /** 扩展数据拉取类长请求: 跟随后端配置的单次超时 (timeoutSeconds, 默认 30s) + 10s 解析/写盘缓冲。
  *  浏览器端 fetch 默认 30s abort 会先于后端超时触发, 大响应接口 (如全量集合竞价
  *  /day, 后端超时 120s) 必须把这层同步放宽。 */
@@ -111,6 +115,60 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
     throw new ApiError(msg, res.status, retryAfter > 0 && Number.isFinite(retryAfter) ? retryAfter * 1000 : undefined)
   }
   return (responseType === 'blob' ? res.blob() : res.json()) as Promise<T>
+}
+
+// ===== DSA (独立部署的 daily_stock_analysis, 只读代理) =====
+//
+// 页面不直连 DSA: 所有请求走 TSP 后端的 /api/dsa/proxy, 由后端按白名单转发.
+// 契约: 上游业务错误 (4xx/5xx) 也以 envelope 返回 (error 非空), 由调用方就地展示;
+// TSP 自身失败 (会话失效 401 / 白名单 403 / 网络) 抛 ApiError.
+async function dsaProxy<T>(
+  path: string,
+  init?: {
+    method?: 'GET' | 'POST'
+    query?: Record<string, string | number | boolean | null | undefined>
+    body?: unknown
+    timeoutMs?: number
+  },
+): Promise<DsaEnvelope<T>> {
+  const params = new URLSearchParams()
+  params.set('path', path)
+  for (const [key, value] of Object.entries(init?.query ?? {})) {
+    if (value === undefined || value === null || value === '') continue
+    params.set(key, String(value))
+  }
+  const method = init?.method ?? 'GET'
+  const timeoutMs = init?.timeoutMs ?? DSA_REQUEST_TIMEOUT_MS
+  const ctl = new AbortController()
+  const timer = window.setTimeout(() => ctl.abort(), timeoutMs)
+  let res: Response
+  try {
+    res = await fetch(`${BASE}/api/dsa/proxy?${params.toString()}`, {
+      method,
+      credentials: 'same-origin',
+      ...(method === 'POST' ? { headers: { 'Content-Type': 'application/json' } } : {}),
+      ...(method === 'POST' && init?.body !== undefined
+        ? { body: JSON.stringify(init.body) }
+        : {}),
+      signal: ctl.signal,
+    })
+  } catch (err) {
+    const msg = err instanceof DOMException && err.name === 'AbortError'
+      ? `DSA 请求超时 (${Math.round(timeoutMs / 1000)}s)`
+      : 'DSA 代理请求失败: 无法连接 TSP 后端'
+    throw new ApiError(msg, 0)
+  } finally {
+    window.clearTimeout(timer)
+  }
+  let body: any = null
+  try {
+    body = await res.json()
+  } catch { /* 非 JSON 响应交给下方统一报错 */ }
+  if (body && typeof body === 'object' && body.source && 'data' in body && 'error' in body) {
+    return body as DsaEnvelope<T>
+  }
+  const detail = typeof body?.detail === 'string' ? body.detail : `${res.status} ${res.statusText}`
+  throw new ApiError(detail, res.status)
 }
 
 // ===== Capabilities =====
@@ -2899,6 +2957,29 @@ export const api = {
     `/api/engine-jobs/${encodeURIComponent(id)}/snapshots/${encodeURIComponent(nodeId)}`,
     { quiet: true },
   ),
+
+  // ===== DSA (daily_stock_analysis 只读分析入口) =====
+  dsaStatus: () => request<DsaStatus>('/api/dsa/status', { quiet: true, timeoutMs: 15_000 }),
+  /** 个股研究聚合档案: 行情 + 日线 + 历史分析 + 资讯情报 */
+  dsaProfile: (code: string, historyDays = 30) =>
+    dsaProxy<DsaStockProfile>(`/api/v1/stocks/${encodeURIComponent(code)}/profile`, {
+      query: { history_days: historyDays },
+    }),
+  dsaReport: (recordId: string | number) =>
+    dsaProxy<DsaAnalysisReport>(`/api/v1/history/${encodeURIComponent(String(recordId))}`),
+  dsaReportNews: (recordId: string | number, limit = 20) =>
+    dsaProxy<DsaNewsList>(`/api/v1/history/${encodeURIComponent(String(recordId))}/news`, {
+      query: { limit },
+    }),
+  /** 触发 DSA 分析任务 (异步). 只产生分析任务, 不改 DSA 配置. */
+  dsaAnalyze: (body: DsaAnalyzeRequest) =>
+    dsaProxy<DsaTaskAccepted>('/api/v1/analysis/analyze', {
+      method: 'POST',
+      body: { async_mode: true, notify: false, report_type: 'detailed', ...body },
+      timeoutMs: DSA_ANALYZE_TIMEOUT_MS,
+    }),
+  dsaTask: (taskId: string) =>
+    dsaProxy<DsaTaskStatus>(`/api/v1/analysis/status/${encodeURIComponent(taskId)}`),
 
   // ===== Auth (访问认证) =====
   authStatus: () =>
