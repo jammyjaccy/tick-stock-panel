@@ -14,11 +14,18 @@ import { api, friendlyStreamError } from '@/lib/api'
 
 export type ReviewPhase = 'idle' | 'loading' | 'streaming' | 'done' | 'error'
 
+export interface NewsSource {
+  provider?: string
+  count?: number
+}
+
 export interface ReviewMeta {
   as_of?: string
   emotion_score?: number
   emotion_label?: string
   summary?: string
+  // 消息面来源标注: 报告里的新闻来自 DSA 资讯池时由后端 meta 下发
+  news_source?: NewsSource | null
 }
 
 export interface ReviewState {

@@ -163,12 +163,17 @@ _SYSTEM_PROMPT = """你是一位拥有 15 年 A 股一线研究经验的技术�
 
 **绝对不要**在无数据时编造 ROE / 增速等数字。
 
-### 5. 📰 消息面(价量异动推断)
-**注意:本期无直接新闻数据输入。** 请基于 K 线的**异动信号**进行客观推断(如:
+### 5. 📰 消息面(有资讯优先用资讯, 无资讯才做价量推断)
+**当用户消息中带有「近期相关资讯(来自 DSA 资讯池)」一段时**: 基于这些真实资讯写消息面 ——
+- 逐条引用并标明来源与时间(如「据 NewsNow 财联社热门 12-04 10:15」), 客观陈述资讯内容与它可能对应的盘面线索
+- 资讯解释不了本次异动时, 明确写一句「资讯未覆盖, 以下为价量推断」, 再按下面的价量方式推断并标注「[推断]」
+- **不得编造该段之外的任何消息**, 也不要把资讯里没提的标的、数字写进本段
+
+**当用户消息中没有这一段时**: 请基于 K 线的**异动信号**进行客观推断(如:
 - 涨停/连板/炸板 → 可能存在利好或资金关注
 - 放量暴跌 → 可能存在未公开扰动
 - 突破放量 → 可能存在催化剂
-明确标注"[推断]",告诉读者这是基于价量的客观推测,真实消息面数据待接入。若无明显异动,直说"近期价量平稳,无明显异动信号"。
+明确标注"[推断]",告诉读者这是基于价量的客观推测。若无明显异动,直说"近期价量平稳,无明显异动信号"。
 
 ### 6. ⚖️ 综合研判与风险提示
 2-3 段,只做客观描述,不下操作结论:
@@ -224,6 +229,25 @@ def _paper_position_part(positions: list[dict], close: float | None, raw_close: 
     )
 
 
+def _news_part(news: list[dict] | None) -> list[str]:
+    """消息面段落: 有资讯才出现, 一条都没有时完全不占段 (不留空标题)。"""
+    lines: list[str] = []
+    for i, item in enumerate(news or [], 1):
+        title = (item.get("title") or "").strip()
+        if not title:
+            continue
+        snippet = (item.get("snippet") or "").strip()
+        source = (item.get("source") or "").strip()
+        pub = (item.get("published_date") or "").strip()
+        meta = " / ".join(p for p in (source, pub) if p)
+        lines.append(f"{i}. {title} ({meta})" if meta else f"{i}. {title}")
+        if snippet:
+            lines.append(f"   {snippet}")
+    if not lines:
+        return []
+    return ["", "## 近期相关资讯(来自 DSA 资讯池)", "\n".join(lines)]
+
+
 def _build_user_prompt(
     kline_tail: list[dict],
     fins: dict[str, list[dict]],
@@ -234,10 +258,13 @@ def _build_user_prompt(
     asset_type: str = "stock",
     paper_positions: list[dict] | None = None,
     raw_close: float | None = None,
+    news: list[dict] | None = None,
 ) -> str:
-    """构建用户消息:标的 + 价位摘要 + 技术指标 JSON + 财务摘要 + 关注点 (+ 虚拟持仓)。
+    """构建用户消息:标的 + 价位摘要 + 技术指标 JSON + 财务摘要 + 资讯 + 关注点 (+ 虚拟持仓)。
 
     asset_type 用于区分无财务数据时的文案:指数/ETF 无财务是常态,不走 Free 文案。
+    news 为 DSA 资讯池归一化后的 [{title, snippet, source, published_date}];
+    空列表/None 时不输出资讯段, 系统提示词第 5 节自动退回价量推断。
     """
     parts: list[str] = [
         f"标的标准代码: {symbol}",
@@ -264,7 +291,7 @@ def _build_user_prompt(
             "",
             "(该标的为指数: 无财务、股本与涨跌停数据。请按系统提示词第 4 节的说明,"
             "在基本面/财务面维度给出\"接入中\"的友好提示,不要编造数据;"
-            "消息面维度基于价量异动推断即可。)",
+            "消息面维度按系统提示词第 5 节处理(有资讯优先引用,无资讯才做价量推断)。)",
         ])
     elif asset_type == "etf":
         parts.extend([
@@ -272,7 +299,7 @@ def _build_user_prompt(
             "(该标的为 ETF: 场内基金无上市公司财务报表、股本与涨跌停口径。"
             "请按系统提示词第 4 节的说明,在基本面/财务面维度明确这是 ETF 常态,"
             "不要编造公司财务数字,也不要写成「财务接入中」;"
-            "消息面维度基于价量异动推断即可。)",
+            "消息面维度按系统提示词第 5 节处理(有资讯优先引用,无资讯才做价量推断)。)",
         ])
     else:
         parts.extend([
@@ -280,6 +307,9 @@ def _build_user_prompt(
             "(该标的暂无财务数据:当前为 Free 模式或尚未同步财务报表。"
             "请按系统提示词第 4 节的说明,在基本面/财务面维度给出\"接入中\"的友好提示,不要编造数据。)",
         ])
+
+    # 消息面资讯(DSA 资讯池): 一条都没有时不出这一段, 系统提示词第 5 节退回价量推断
+    parts.extend(_news_part(news))
 
     from app.services.ai_provider import build_focus_instruction
     focus_instruction = build_focus_instruction(focus, report_name="个股分析报告")
@@ -320,14 +350,17 @@ async def analyze_stock_stream(
     data_dir: Path,
     symbol: str,
     focus: str = "",
+    news: list[dict] | None = None,
 ) -> AsyncIterator[str]:
     """流式个股分析:yield 出每个 NDJSON 事件。
 
     协议(与 financial_analyzer 一致,前端解析无差异):
-      {"type":"meta","symbol","summary","levels"}  数据 + 价位摘要
+      {"type":"meta","symbol","summary","levels","news_source"}  数据 + 价位摘要 + 消息面来源
       {"type":"delta","content":"..."}             逐 chunk 文本
       {"type":"error","message":"..."}
       {"type":"done"}
+
+    news: 调用方预取的个股资讯(DSA 资讯池归一化形状); 不传则完全没有消息面段。
     """
     # 1. 加载 K 线
     df = _load_kline(repo, symbol)
@@ -353,6 +386,7 @@ async def analyze_stock_stream(
         "summary": summarize_levels(levels, close),
         "levels": levels,
         "close": close,
+        "news_source": {"provider": "dsa", "count": len(news)} if news else None,
     }, ensure_ascii=False)
 
     # 5+6. 构建提示词 + 流式调用 LLM(整体 try-except,任何异常都 yield error,避免前端卡死)
@@ -376,7 +410,7 @@ async def analyze_stock_stream(
         kline_tail = _clean_rows(df, _KLINE_KEEP_COLS)
         user_prompt = _build_user_prompt(kline_tail, fins, levels, close, symbol, focus,
                                          asset_type=asset_type, paper_positions=paper_positions,
-                                         raw_close=raw_close)
+                                         raw_close=raw_close, news=news)
         got_content = False
         async for delta in stream_ai_text(
             [
