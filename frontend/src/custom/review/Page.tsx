@@ -376,6 +376,7 @@ export function ReviewPage() {
                   error={error}
                   isGenerating={isGenerating}
                   viewing={viewing}
+                  newsCount={meta?.news_source?.count ?? 0}
                   onCopy={copyContent}
                   onDownload={downloadContent}
                   onRegenerate={generate}
@@ -805,13 +806,14 @@ function MarketSummaryBar({ data }: { data: OverviewMarket }) {
 // 报告面板(流式 + 错误 + 历史/完成态)
 // ================================================================
 function ReportPanel({
-  phase, content, error, isGenerating, viewing, onCopy, onDownload, onRegenerate, reportEndRef,
+  phase, content, error, isGenerating, viewing, newsCount, onCopy, onDownload, onRegenerate, reportEndRef,
 }: {
   phase: ReviewPhase
   content: string
   error: string
   isGenerating: boolean
   viewing: AiReviewReport | null
+  newsCount: number
   onCopy: () => void
   onDownload: () => void
   onRegenerate: () => void
@@ -908,6 +910,10 @@ function ReportPanel({
         )}
       </div>
       <div className="max-h-[calc(100vh-22rem)] overflow-y-auto px-5 py-4">
+        {/* 消息面来源标注: 仅当本期真的注入了 DSA 资讯时展示 (历史归档报告无 meta, 不显示) */}
+        {newsCount > 0 && !showViewingTag && (
+          <div className="mb-3 text-[11px] text-muted">消息面来源: DSA 资讯池 · {newsCount} 条</div>
+        )}
         {isLoading ? (
           <div className="flex flex-col items-center justify-center gap-3 py-16">
             <div className="relative">

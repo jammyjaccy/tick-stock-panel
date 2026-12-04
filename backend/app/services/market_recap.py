@@ -286,6 +286,21 @@ def _recap_summary(overview: dict) -> str:
 # 流式主入口
 # ================================================================
 
+async def _load_market_news() -> list[dict]:
+    """取 DSA 资讯池的大盘消息面 (fail-open: 任何问题都返回 []).
+
+    放在服务层而不是 API 层: 手动复盘 (api/market_recap) 与定时复盘
+    (jobs/daily_pipeline) 共用同一条注入链路, 不用两处各写一遍取数逻辑。
+    DSA 是可选扩展, 导入失败 (裁剪部署) 也只降级成没有消息面。
+    """
+    try:
+        from app.custom.dsa_analysis.intel_feed import fetch_market_news
+    except Exception as exc:  # noqa: BLE001 - 扩展缺失不得影响复盘主流程
+        logger.warning("DSA 资讯池模块不可用 (跳过消息面注入): %s", exc)
+        return []
+    return await fetch_market_news()
+
+
 async def recap_market_stream(
     repo,
     quote_service=None,
@@ -301,7 +316,7 @@ async def recap_market_stream(
         quote_service / depth_service: 可选,数据装配依赖。
         as_of: 复盘日期,None 取最新有数据日。
         focus: 用户追加的复盘关注点。
-        news: 预检索的新闻列表(P1 不传,留 None 走降级说明;P3 由 news_search 注入)。
+        news: 预检索的新闻列表;None 时内部从 DSA 资讯池取 (取不到就走降级说明)。
     """
     # 1. 装配市场总览
     overview = build_market_overview(repo, quote_service, depth_service, as_of)
@@ -314,18 +329,24 @@ async def recap_market_stream(
         }, ensure_ascii=False)
         return
 
+    # 2. 消息面: DSA 资讯池 (只读, 失败即空, 不影响复盘)
+    #    必须在 meta 之前取, meta 要带 news_source 供前端标注来源。
+    if news is None:
+        news = await _load_market_news()
+
     emo = overview.get("emotion") or {}
 
-    # 2. meta 事件(前端据此先渲染信号灯/看板)
+    # 3. meta 事件(前端据此先渲染信号灯/看板)
     yield json.dumps({
         "type": "meta",
         "as_of": as_of_str,
         "emotion_score": emo.get("score", 50),
         "emotion_label": emo.get("label", "—"),
         "summary": _recap_summary(overview),
+        "news_source": {"provider": "dsa", "count": len(news)} if news else None,
     }, ensure_ascii=False)
 
-    # 3+4. 构建 prompt + 流式调用 LLM(整体 try-except,任何异常 yield error,避免前端卡死)
+    # 4+5. 构建 prompt + 流式调用 LLM(整体 try-except,任何异常 yield error,避免前端卡死)
     try:
         from app.services.ai_provider import stream_ai_text
 

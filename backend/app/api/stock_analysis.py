@@ -167,7 +167,19 @@ async def analyze_stock(request: Request, req: AnalyzeRequest):
     data_dir = repo.store.data_dir
 
     async def stream_gen():
-        async for chunk in with_heartbeat(analyze_stock_stream(repo, data_dir, req.symbol, req.focus)):
+        # 消息面: 先查名称再查 DSA 资讯池 (只读, 失败即空, 不影响分析主流程)
+        news: list[dict] = []
+        try:
+            from app.custom.dsa_analysis.intel_feed import fetch_symbol_news
+
+            name = repo.get_name_map([req.symbol]).get(req.symbol)
+            news = await fetch_symbol_news(req.symbol, name)
+        except Exception as exc:  # noqa: BLE001 - 资讯取不到不得影响分析
+            logger.warning("DSA 个股资讯获取失败 (跳过消息面注入): %s", exc)
+
+        async for chunk in with_heartbeat(
+            analyze_stock_stream(repo, data_dir, req.symbol, req.focus, news)
+        ):
             yield chunk + "\n"
 
     return StreamingResponse(

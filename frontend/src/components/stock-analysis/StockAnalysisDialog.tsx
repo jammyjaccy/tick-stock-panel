@@ -38,7 +38,8 @@ function getContent(task: ActiveTask | HistoryReport | null): string {
 function getMeta(task: ActiveTask | HistoryReport | null) {
   if (!task) return null
   if ('meta' in task) return task.meta
-  return { summary: task.summary, close: task.close, levels: task.levels }
+  // 历史报告不持久化 news_source: 归档正文已含引用出处
+  return { summary: task.summary, close: task.close, levels: task.levels, news_source: null }
 }
 
 export function StockAnalysisDialog({ task, mode, minimized }: Props) {
@@ -131,6 +132,12 @@ export function StockAnalysisDialog({ task, mode, minimized }: Props) {
                     <span className="shrink-0">{fmtRelative(task.created_at)}</span>
                   )}
                 </div>
+                {/* 消息面来源标注: 仅当本期真的注入了 DSA 资讯时展示 */}
+                {(meta?.news_source?.count ?? 0) > 0 && (
+                  <div className="mt-0.5 text-[10px] text-muted">
+                    消息面来源: DSA 资讯池 · {meta?.news_source?.count} 条
+                  </div>
+                )}
               </div>
               <div className="flex items-center gap-1 shrink-0">
                 {content && !isWorking && (
