@@ -79,3 +79,12 @@ export function taskStatusText(status?: string | null): string {
 export function isTerminalTaskStatus(status?: string | null): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled'
 }
+
+/** DSA profile 请求是否值得自动重试: 只重试超时和 5xx, 白名单拒绝/参数错误重试无用. */
+export function isRetryableDsaError(error: unknown): boolean {
+  const status = (error as { status?: number } | null)?.status
+  // 没有 status (或 status 0) 表示网络层就失败了 (含 ApiError 的 0 超时), 值得再试一次;
+  // 5xx 已覆盖 502/503/504 这几种网关与上游超时.
+  if (typeof status !== 'number') return true
+  return status === 0 || status >= 500
+}

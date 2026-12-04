@@ -28,8 +28,8 @@ import type {
 } from '@/lib/dsaTypes'
 import { DsaNewsLink, DsaSourceLine } from './SourceLine'
 import {
-  fmtAmount, fmtDsaTime, fmtPercent, fmtPrice, isTerminalTaskStatus,
-  limitationText, priceTone, taskStatusText,
+  fmtAmount, fmtDsaTime, fmtPercent, fmtPrice, isRetryableDsaError,
+  isTerminalTaskStatus, limitationText, priceTone, taskStatusText,
 } from './format'
 
 const PROFILE_HISTORY_DAYS = 30
@@ -390,7 +390,10 @@ export function DsaAnalysisPage() {
     queryKey: QK.dsaProfile(code, PROFILE_HISTORY_DAYS),
     queryFn: () => api.dsaProfile(code, PROFILE_HISTORY_DAYS),
     enabled: Boolean(code) && !dsaDown,
-    retry: false,
+    // 首次加载可能贴着后端超时上限回来, 只对超时/5xx 自动重试一次;
+    // 白名单拒绝 (403), 参数错误和 DSA 业务错误重试也不会成功.
+    retry: (failureCount, error) => failureCount < 1 && isRetryableDsaError(error),
+    retryDelay: 1_500,
     staleTime: 30_000,
   })
   const profileEnvelope = profileQuery.data
@@ -536,6 +539,12 @@ export function DsaAnalysisPage() {
             </p>
             {statusData?.detail && <p className="mt-1 text-[11px] text-warning">{statusData.detail}</p>}
           </Card>
+        )}
+
+        {code && !dsaDown && profileQuery.failureCount > 0 && profileQuery.isFetching && (
+          <p data-testid="dsa-profile-retrying" className="px-1 text-[11px] text-muted">
+            首次加载较慢, 正在重试...
+          </p>
         )}
 
         {code && !dsaDown && profileQuery.isLoading && (
