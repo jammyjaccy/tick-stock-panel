@@ -8,6 +8,7 @@
 - 上游错误: 4xx 透传错误、5xx 映射 502、401/403 映射 502 (不误触发 TSP 登录跳转)
 - DSA 不可达: 503 与清晰文案; status 探活永远 200
 - 查询参数转发: 去掉代理自身 path, 其余保留
+- 读超时分级: analyze 60s / profile 45s / 其余 20s
 - 请求体限制: 非 JSON 415、超大 413
 - 扩展发现: configure_backend_extensions 注册 /api/dsa 路由
 """
@@ -22,7 +23,10 @@ from fastapi.testclient import TestClient
 from app.custom.dsa_analysis import EXTENSION_ID, routes
 from app.custom.dsa_analysis import client as dsa_client
 from app.custom.dsa_analysis.client import (
+    ANALYZE_READ_TIMEOUT_S,
     DEFAULT_BASE_URL,
+    DEFAULT_READ_TIMEOUT_S,
+    PROFILE_READ_TIMEOUT_S,
     DsaConfigError,
     DsaPathRejectedError,
     DsaUpstreamError,
@@ -240,6 +244,55 @@ def test_proxy_post_analysis_forwards_json_body(client, monkeypatch):
         "notify": False,
     }
     assert recorder.calls[0]["timeout_s"] == 60.0
+
+
+@pytest.mark.parametrize(
+    "target,expected",
+    [
+        ("/api/v1/analysis/analyze", ANALYZE_READ_TIMEOUT_S),
+        ("/api/v1/stocks/600519/profile", PROFILE_READ_TIMEOUT_S),
+        ("/api/v1/stocks/00700/profile", PROFILE_READ_TIMEOUT_S),
+        ("/api/v1/stocks/600519/quote", DEFAULT_READ_TIMEOUT_S),
+        ("/api/v1/history", DEFAULT_READ_TIMEOUT_S),
+        ("/api/v1/analysis/status/abc", DEFAULT_READ_TIMEOUT_S),
+    ],
+)
+def test_read_timeout_for_picks_timeout_per_endpoint(target, expected):
+    assert routes._read_timeout_for(target) == expected
+
+
+def test_read_timeout_analyze_wins_over_profile_suffix():
+    """三级判定保持 analyze 优先, 不因路径里出现 profile 字样而降级到 45s."""
+    assert (
+        routes._read_timeout_for("/api/v1/stocks/600519/profile/analysis/analyze")
+        == ANALYZE_READ_TIMEOUT_S
+    )
+
+
+def test_proxy_uses_profile_timeout_for_profile_path(client, monkeypatch):
+    """profile 聚合多块数据实测 8-18s, 代理需要 45s 而不是默认 20s."""
+    recorder = _Recorder(_json_response('{"requested_code":"600519"}'))
+    monkeypatch.setattr(routes, "fetch_upstream", recorder)
+
+    resp = client.get(
+        "/api/dsa/proxy", params={"path": "/api/v1/stocks/600519/profile"}
+    )
+
+    assert resp.status_code == 200
+    assert recorder.calls[0]["timeout_s"] == 45.0
+
+
+def test_proxy_keeps_default_timeout_for_other_reads(client, monkeypatch):
+    """只有 profile 放宽, 其余只读接口仍保持 20s, 避免整体变慢."""
+    recorder = _Recorder(_json_response("[]"))
+    monkeypatch.setattr(routes, "fetch_upstream", recorder)
+
+    resp = client.get(
+        "/api/dsa/proxy", params={"path": "/api/v1/stocks/600519/quote"}
+    )
+
+    assert resp.status_code == 200
+    assert recorder.calls[0]["timeout_s"] == 20.0
 
 
 def test_proxy_rejects_write_path_without_calling_dsa(client, monkeypatch):

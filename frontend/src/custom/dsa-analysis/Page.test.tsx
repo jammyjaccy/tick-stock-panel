@@ -3,7 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { api } from '@/lib/api'
+import { api, ApiError } from '@/lib/api'
 import type { DsaEnvelope, DsaSourceMeta, DsaStatus, DsaStockProfile } from '@/lib/dsaTypes'
 import { DsaAnalysisPage } from './Page'
 
@@ -99,6 +99,16 @@ afterEach(async () => {
 
 async function settle() {
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+}
+
+/** 轮询到条件成立, 用于等自动重试 (retryDelay 1.5s) 完成. */
+async function waitFor(check: () => boolean, timeoutMs = 4_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (check()) return
+    await settle()
+  }
+  throw new Error('等待状态变化超时')
 }
 
 async function render() {
@@ -253,5 +263,36 @@ describe('DsaAnalysisPage', () => {
     // 任务结束后应立即允许重试, 不能永久禁用按钮
     const retry = host.querySelector('[data-testid="dsa-trigger-analysis"]') as HTMLButtonElement
     expect(retry.disabled).toBe(false)
+  })
+
+  it('retries the profile once when the first attempt times out', async () => {
+    vi.mocked(api.dsaProfile)
+      .mockRejectedValueOnce(new ApiError('DSA 响应超时 (45s)', 504))
+      .mockResolvedValue(envelope(PROFILE))
+
+    await render()
+    await queryStock('600519')
+
+    // 重试期间只提示"首次加载较慢", 不提前展示错误卡片
+    await waitFor(() => Boolean(host.querySelector('[data-testid="dsa-profile-retrying"]')))
+    expect(host.querySelector('[data-testid="dsa-profile-error"]')).toBeNull()
+
+    await waitFor(() => (host.textContent ?? '').includes('贵州茅台'))
+    expect(api.dsaProfile).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not retry a profile request rejected by the DSA whitelist', async () => {
+    vi.mocked(api.dsaProfile).mockRejectedValue(
+      new ApiError('GET /api/v1/stocks/600519/profile 不在 DSA 只读白名单内', 403),
+    )
+
+    await render()
+    await queryStock('600519')
+    await waitFor(() => Boolean(host.querySelector('[data-testid="dsa-profile-error"]')))
+    // 等过 retryDelay 再断言, 避免把"还没来得及重试"当成"不重试"
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1_800)) })
+
+    expect(api.dsaProfile).toHaveBeenCalledTimes(1)
+    expect(host.textContent).toContain('不在 DSA 只读白名单内')
   })
 })

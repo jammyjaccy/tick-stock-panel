@@ -20,6 +20,7 @@ from .client import (
     DEFAULT_BASE_URL,
     DEFAULT_READ_TIMEOUT_S,
     DSA_BASE_URL_ENV,
+    PROFILE_READ_TIMEOUT_S,
     DsaConfigError,
     DsaPathRejectedError,
     DsaUpstreamError,
@@ -37,6 +38,15 @@ router = APIRouter(prefix="/api/dsa", tags=["dsa"])
 SERVICE_NAME = "daily_stock_analysis"
 _MAX_BODY_BYTES = 64_000
 _DETAIL_MAX_CHARS = 500
+
+
+def _read_timeout_for(target: str) -> float:
+    """按目标端点选读超时: analyze 最久, profile 聚合多块数据次之, 其余用默认值."""
+    if target.endswith("/analysis/analyze"):
+        return ANALYZE_READ_TIMEOUT_S
+    if target.endswith("/profile"):
+        return PROFILE_READ_TIMEOUT_S
+    return DEFAULT_READ_TIMEOUT_S
 
 
 def _now_iso() -> str:
@@ -197,11 +207,7 @@ async def _proxy(request: Request, path: str) -> JSONResponse:
             if not isinstance(body, (dict, list)):
                 raise HTTPException(status_code=400, detail="JSON 请求体必须是对象或数组")
 
-    timeout_s = (
-        ANALYZE_READ_TIMEOUT_S
-        if target.endswith("/analysis/analyze")
-        else DEFAULT_READ_TIMEOUT_S
-    )
+    timeout_s = _read_timeout_for(target)
     try:
         upstream = await fetch_upstream(
             base_url,

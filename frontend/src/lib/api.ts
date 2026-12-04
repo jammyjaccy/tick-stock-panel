@@ -59,6 +59,8 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 const COMPUTE_REQUEST_TIMEOUT_MS = 300_000
 /** DSA 只读代理: 普通读取 40s, 触发分析 90s (DSA 侧 LLM 首包可能较慢)。 */
 const DSA_REQUEST_TIMEOUT_MS = 40_000
+/** profile 聚合行情+日线+报告+资讯+持仓, 后端读超时已放宽到 45s, 这里必须留出余量. */
+const DSA_PROFILE_TIMEOUT_MS = 60_000
 const DSA_ANALYZE_TIMEOUT_MS = 90_000
 /** 扩展数据拉取类长请求: 跟随后端配置的单次超时 (timeoutSeconds, 默认 30s) + 10s 解析/写盘缓冲。
  *  浏览器端 fetch 默认 30s abort 会先于后端超时触发, 大响应接口 (如全量集合竞价
@@ -2964,6 +2966,7 @@ export const api = {
   dsaProfile: (code: string, historyDays = 30) =>
     dsaProxy<DsaStockProfile>(`/api/v1/stocks/${encodeURIComponent(code)}/profile`, {
       query: { history_days: historyDays },
+      timeoutMs: DSA_PROFILE_TIMEOUT_MS,
     }),
   dsaReport: (recordId: string | number) =>
     dsaProxy<DsaAnalysisReport>(`/api/v1/history/${encodeURIComponent(String(recordId))}`),

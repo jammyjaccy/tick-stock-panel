@@ -23,6 +23,9 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8001"
 
 DEFAULT_CONNECT_TIMEOUT_S = 3.0
 DEFAULT_READ_TIMEOUT_S = 20.0
+# profile 要聚合行情 + 日线 + 历史报告 + 资讯 + 持仓, 实测 A 股 17-18s,
+# 港股 8.5-11.5s 且偶发首次超 20s, 20s 会直接 504, 因此单列一档.
+PROFILE_READ_TIMEOUT_S = 45.0
 ANALYZE_READ_TIMEOUT_S = 60.0
 
 _CODE = r"[A-Za-z0-9._-]{1,32}"
