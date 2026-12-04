@@ -11,6 +11,10 @@ DSA 未配置 / 不可达 / 超时 / 返回异常, 一律返回 [], 调用方的
   - title 去空白后不足 8 字直接丢 (挡掉雪球热门的 4 字票名条目);
   - title 与 snippet 都没有实义字符 (如 summary 只有 "✰") 的丢掉;
   - 同一 title 只保留一条。
+
+来源与排序约束 (大盘消息面靠这几条保证视角不是单一的):
+  - 有真实 published_at 的条目排在只有 fetched_at 的条目前面;
+  - 同一个来源最多 3 条 (否则 8 个位置会被财联社一家吃光)。
 """
 from __future__ import annotations
 
@@ -99,10 +103,19 @@ def _fmt_ts(moment: datetime | None) -> str:
     return moment.strftime("%Y-%m-%d %H:%M") if moment else ""
 
 
-def _sort_key(item: dict) -> float:
-    """按 published_at 优先、 fetched_at 兜底排序; 都没有的排最后。"""
-    ts = _published_ts(item) or _fetched_ts(item)
-    return ts.timestamp() if ts else 0.0
+def _sort_key(item: dict) -> tuple[int, float]:
+    """排序键: 有真实 published_at 的排在前面, 同组内按时间戳倒序。
+
+    不能只按 "published_at 或 fetched_at" 排序: 财联社这批条目的 published_at 全为
+    null, 回落成 fetched_at (刚抓取的时刻) 后会永远压过有真实发布时间的条目 —— 实测
+    8 个位置全被同一家吃光, 语义也反了 (越是没有时间戳的越"新")。
+    所以先按"有没有发布时间"分组 (有=1, 排前), 组内才比时间。
+    """
+    published = _published_ts(item)
+    if published is not None:
+        return (1, published.timestamp())
+    fetched = _fetched_ts(item)
+    return (0, fetched.timestamp() if fetched else 0.0)
 
 
 def _source_label(item: dict) -> str:
@@ -133,16 +146,22 @@ def _normalize_many(
     *,
     limit: int,
     required_terms: tuple[str, ...] = (),
+    per_source_limit: int | None = 3,
 ) -> list[dict]:
-    """排序 + 质量过滤 + 去重 + 截断。
+    """排序 + 质量过滤 + 去重 + 来源均衡 + 截断。
 
     required_terms 非空时, 原始条目的 title/summary 必须真的出现其中之一
     (DSA 的 query 是粗粒度子串匹配, 结果可能过宽, 这里二次核验)。
+
+    per_source_limit: 单个来源最多保留几条。财联社一次能占满全部位置, 消息面就只剩
+    一家视角 —— 那不是"嗂信息"。超过上限的跳过继续往后取, 直到凑满 limit 或没候选。
+    None 表示不限 (个股这种总量 0-5 条的链路不应被上限削掉)。
     """
     if limit <= 0:
         return []
     out: list[dict] = []
     seen: set[str] = set()
+    source_counts: dict[str, int] = {}
     for item in sorted(raw_items, key=_sort_key, reverse=True):
         if not isinstance(item, dict):
             continue
@@ -153,7 +172,11 @@ def _normalize_many(
         row = _normalize_item(item)
         if row is None or row["title"] in seen:
             continue
+        source = row["source"]
+        if per_source_limit is not None and source_counts.get(source, 0) >= per_source_limit:
+            continue
         seen.add(row["title"])
+        source_counts[source] = source_counts.get(source, 0) + 1
         out.append(row)
         if len(out) >= limit:
             break
@@ -247,4 +270,7 @@ async def fetch_symbol_news(
     collected: list[dict] = []
     for term in queries:
         collected.extend(await _fetch_items(_page_query(query=term)))
-    return _normalize_many(collected, limit=limit, required_terms=required)
+    # 个股本来就只有 0-3 条, 不施加来源上限 (否则同一家的两条相关资讯会被剔掉)
+    return _normalize_many(
+        collected, limit=limit, required_terms=required, per_source_limit=None
+    )

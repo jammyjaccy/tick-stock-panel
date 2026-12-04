@@ -146,6 +146,67 @@ def test_items_sorted_by_time_descending(upstream):
     assert rows[0]["title"] == "券商晨会精华：DeepSeek+昇腾引领，国模配国芯加速"
 
 
+def test_items_with_published_at_rank_before_fetched_at_only(upstream):
+    """有真实 published_at 的条目必须排在只有 fetched_at 的条目前面。
+
+    财联社的 published_at 全为 null, 回落成 fetched_at (刚抓取的时刻) 后会把
+    "没有发布时间"变成"最新", 实测会把 8 个位置全占掉。
+    """
+    upstream(lambda q: _json_response([
+        # 同一来源, 无发布时间 (回落 fetched_at = 11:16, 比下面那条新)
+        _item("券商晨会精华：DeepSeek+昇腾引领，国模配国芯加速", published_at=None),
+        # 同一来源, 有真实发布时间但更早
+        _item("白酒股集体走强，贵州茅台收复1500元", published_at="2026-12-04T02:15:00"),
+    ]))
+
+    rows = asyncio_run(intel_feed.fetch_market_news())
+
+    assert [r["title"] for r in rows] == [
+        "白酒股集体走强，贵州茅台收复1500元",
+        "券商晨会精华：DeepSeek+昇腾引领，国模配国芯加速",
+    ]
+
+
+def test_market_news_caps_each_source(upstream):
+    """单个来源最多 3 条: 4 条同源 + 2 条另一源, limit=5 时应为 3+2。"""
+    def _bulk(prefix: str, source: str, count: int) -> list[dict]:
+        return [
+            _item(
+                f"{prefix}第{i}条新闻标题足够长了",
+                source_name=source,
+                published_at=f"2026-12-04T0{i}:30:00",
+            )
+            for i in range(1, count + 1)
+        ]
+
+    upstream(lambda q: _json_response(
+        _bulk("财联社", "NewsNow 财联社热门", 4) + _bulk("金十数据", "NewsNow 金十数据", 2)
+    ))
+
+    rows = asyncio_run(intel_feed.fetch_market_news(limit=5))
+
+    sources = [r["source"] for r in rows]
+    assert len(rows) == 5
+    assert sources.count("NewsNow 财联社热门 / DSA") == 3
+    assert sources.count("NewsNow 金十数据 / DSA") == 2
+    # 被削掉的是同一来源里最旧的那条 (第1条 = 01:30)
+    assert "财联社第1条新闻标题足够长了" not in [r["title"] for r in rows]
+
+
+def test_symbol_news_not_capped_by_source(upstream):
+    """个股资讯总量很小, 同一家的多条相关资讯不得被来源上限削掉。"""
+    upstream(lambda q: _json_response([
+        _item("白酒股集体走强，贵州茅台收复1500元", published_at="2026-12-04T02:15:00"),
+        _item("贵州茅台获主力资金净流入4.20亿元", published_at="2026-12-04T02:40:00"),
+        _item("贵州茅台创近10个月新高，机构上调目标价", published_at="2026-12-04T02:50:00"),
+        _item("贵州茅台今日大宗交易成交1.2亿元", published_at="2026-12-04T02:55:00"),
+    ]))
+
+    rows = asyncio_run(intel_feed.fetch_symbol_news("600519.SH", "贵州茅台", limit=4))
+
+    assert len(rows) == 4
+
+
 # ---------------------------------------------------------------- 请求形状
 def test_market_news_requests_each_market_one_page(upstream):
     calls = upstream(lambda q: _json_response([_item("央行将开展8000亿元买断式逆回购操作")]))
