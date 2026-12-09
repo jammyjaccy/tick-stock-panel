@@ -91,8 +91,8 @@ def _apply_position_policy(
 class MatcherConfig:
     # matching 为向后兼容入口: 仅传 matching 时, entry_fill/exit_fill 都取 matching 的值。
     # 显式传入 entry_fill/exit_fill 时以二者为准 (允许建仓/清仓口径不同)。
-    matching: Literal["close_t", "open_t+1"] = "close_t"
-    entry_fill: Literal["close_t", "open_t+1"] | None = None
+    matching: Literal["close_t", "open_t", "open_t+1"] = "close_t"
+    entry_fill: Literal["close_t", "open_t", "open_t+1"] | None = None
     exit_fill: Literal["close_t", "open_t+1", "signal_next_minute"] | None = None
     # 成本模型: 优先使用拆分口径 (佣金双边 + 印花税仅卖出 + 滑点双边)。
     # 未设 commission_pct 时回退到 fees_pct 作为双边佣金 (向后兼容, 无印花税)。
@@ -117,11 +117,12 @@ class MatcherConfig:
     # 这两个字段不参与任何缓存键/序列化。
     position_policy_compute: Callable[..., object] | None = None
     position_policy_params: dict | None = None
-    # 分钟K精确成交: 开启后, 信号触发日的成交价用当日分钟K优化
+    # 分钟K精确成交: 次日执行可用成交日分钟K细化，收盘确认的信号保留收盘价
     # (有参考线→穿越价, 无参考线→VWAP)。数据缺失时降级为日K口径。
     minute_fill: bool = False
     # 回测资产类型: 分钟K按资产类型分开存储, 精确成交据此路由分钟分区 (不凭代码格式猜测)。
     asset_type: str = "stock"
+    score_descending: bool = True
 
     def __post_init__(self) -> None:
         # 解析最终口径: 优先 entry_fill/exit_fill, 否则回退到 matching (向后兼容)。
@@ -129,6 +130,11 @@ class MatcherConfig:
             self.entry_fill = self.matching
         if self.exit_fill is None:
             self.exit_fill = self.matching
+
+    def refines_daily_fill(self, side: str) -> bool:
+        # 全日分钟行情只能细化前一交易日已知的信号。显式分钟触发价另行处理。
+        timing = self.entry_fill if side == "buy" else self.exit_fill
+        return self.minute_fill and timing == "open_t+1"
 
     def _commission_pct(self) -> float:
         # commission_pct 显式给出时优先, 否则回退 fees_pct (向后兼容双边佣金)。
@@ -218,10 +224,13 @@ class LegacySimulator:
     def __init__(self, *, minute_loader: Callable | None = None):
         self._minute_loader = minute_loader
 
-    def _minute_data(self, symbols, dates, asset_type):
-        return (
-            {} if self._minute_loader is None else self._minute_loader(symbols, dates, asset_type)
-        )
+    def _minute_data(self, symbols, dates, asset_type, *, raw_prices: bool = False):
+        if self._minute_loader is None:
+            return {}
+        try:
+            return self._minute_loader(symbols, dates, asset_type, raw_prices=raw_prices)
+        except TypeError:
+            return self._minute_loader(symbols, dates, asset_type)
 
     def simulate(
         self,
@@ -260,7 +269,7 @@ class LegacySimulator:
         same_prev_symbol = np.zeros(n, dtype=bool)
         same_prev_symbol[1:] = panel_symbols[1:] == panel_symbols[:-1]
 
-        entry_prices = open_prices if config.entry_fill == "open_t+1" else close_prices
+        entry_prices = open_prices if config.entry_fill in ("open_t", "open_t+1") else close_prices
         exit_prices = open_prices if config.exit_fill == "open_t+1" else close_prices
 
         if config.entry_fill == "open_t+1":
@@ -408,7 +417,7 @@ class LegacySimulator:
     @staticmethod
     def _resolve_entry_prices(matrix: MarketMatrix, config: MatcherConfig) -> np.ndarray:
         """入场价矩阵: 分钟策略的逐格覆盖有限值处优先, 否则按 open/close 惯例。"""
-        base = matrix.open if config.entry_fill == "open_t+1" else matrix.close
+        base = matrix.open if config.entry_fill in ("open_t", "open_t+1") else matrix.close
         if matrix.entry_price is None:
             return base
         return np.where(np.isfinite(matrix.entry_price), matrix.entry_price, base)
@@ -447,7 +456,12 @@ class LegacySimulator:
             dates = {matrix.timestamp_labels[int(t)][:10] for t in trigger_times}
             symbols = {matrix.symbols[int(a)] for a in trigger_assets}
             if dates and symbols:
-                loaded = self._minute_data(list(symbols), dates, config.asset_type)
+                loaded = self._minute_data(
+                    list(symbols),
+                    dates,
+                    config.asset_type,
+                    raw_prices=matrix.price_scale is not None,
+                )
                 minute_cache = {
                     key: value
                     for key, value in loaded.items()
@@ -479,7 +493,7 @@ class LegacySimulator:
             return matrix.timestamp_labels[signal_time][:10] if signal_time >= 0 else fallback
 
         def _refill(time_id: int, asset_id: int, side: str, daily_price: float) -> float:
-            if not config.minute_fill or not minute_cache:
+            if not config.refines_daily_fill(side) or not minute_cache:
                 return daily_price
             rows = minute_cache.get(
                 (matrix.symbols[asset_id], matrix.timestamp_labels[time_id][:10])
@@ -529,14 +543,10 @@ class LegacySimulator:
             return bool(flags[time_id, asset_id]) and same
 
         def _intraday_entry(time_id: int, asset_id: int) -> bool:
-            """该格建仓是否发生在盘中: 分钟策略的逐格价格覆盖 (entry_price) 有限,
-            或 minute_fill 细化可用。粗粒度: 只要有分钟数据即视为盘中 — 方向保守
-            (多计入峰值 → 早退出), 不会像漏计那样高估收益。"""
-            if matrix.entry_price is not None and bool(
+            """按收盘入场时，只有显式的分钟策略覆盖价代表盘中成交。"""
+            return matrix.entry_price is not None and bool(
                 np.isfinite(matrix.entry_price[time_id, asset_id])
-            ):
-                return True
-            return config.minute_fill and bool(minute_cache)
+            )
 
         def _can_buy(time_id: int, asset_id: int) -> tuple[bool, str]:
             if not matrix.tradable[time_id, asset_id]:
@@ -744,7 +754,7 @@ class LegacySimulator:
                 "hold_days": 0,
                 # close_t 且收盘价成交: 当日 high 发生在建仓之前, 不得进入移动止损
                 # 峰值 (峰值虚高会把风控线整体上移、退出提前 — 时间口径错误);
-                # 盘中成交 (分钟策略的 entry_price_override / minute_fill 细化)
+                # 盘中成交 (分钟策略的 entry_price_override)
                 # 建仓后冲高合法, 仍计入。open 成交同理。
                 "max_high": (
                     entry_price
@@ -887,7 +897,7 @@ class LegacySimulator:
         low_prices = panel["low"].to_numpy()
         close_prices = panel["close"].to_numpy()
         # 撮合价: 建仓/清仓各自独立选列。
-        entry_prices = open_prices if config.entry_fill == "open_t+1" else close_prices
+        entry_prices = open_prices if config.entry_fill in ("open_t", "open_t+1") else close_prices
         exit_prices = open_prices if config.exit_fill == "open_t+1" else close_prices
 
         # ── 分钟K精确成交预加载 (同 simulate_portfolio) ──
@@ -906,7 +916,7 @@ class LegacySimulator:
                         minute_cache[_key] = _marr
 
         def _refill_price(idx: int, side: str, daily_price: float) -> float:
-            if not config.minute_fill or not minute_cache:
+            if not config.refines_daily_fill(side) or not minute_cache:
                 return daily_price
             _sym = str(panel_symbols[idx])
             _d = self._date_str(panel_dates[idx])
@@ -1239,8 +1249,7 @@ class LegacySimulator:
                 "blocked_exit_days": 0,
             }
             hi = float(high_prices[entry_idx])
-            legacy_intraday_entry = config.minute_fill and bool(minute_cache)
-            if (config.entry_fill != "close_t" or legacy_intraday_entry) and _valid_price(hi):
+            if config.entry_fill != "close_t" and _valid_price(hi):
                 pos["max_high"] = max(float(pos["max_high"]), hi)
 
             closed = False
@@ -1472,7 +1481,12 @@ class LegacySimulator:
             trigger_dates = {matrix.timestamp_labels[int(t)][:10] for t in trigger_times}
             trigger_symbols = {matrix.symbols[int(a)] for a in trigger_assets}
             if trigger_dates and trigger_symbols:
-                loaded = self._minute_data(list(trigger_symbols), trigger_dates, config.asset_type)
+                loaded = self._minute_data(
+                    list(trigger_symbols),
+                    trigger_dates,
+                    config.asset_type,
+                    raw_prices=matrix.price_scale is not None,
+                )
                 minute_cache = {
                     key: value
                     for key, value in loaded.items()
@@ -1501,7 +1515,7 @@ class LegacySimulator:
             return total
 
         def _refill_price(time_id: int, asset_id: int, side: str, daily_price: float) -> float:
-            if not config.minute_fill or not minute_cache:
+            if not config.refines_daily_fill(side) or not minute_cache:
                 return daily_price
             key = (matrix.symbols[asset_id], matrix.timestamp_labels[time_id][:10])
             minute_rows = minute_cache.get(key)
@@ -1549,14 +1563,10 @@ class LegacySimulator:
             return bool(flag[time_id, asset_id]) and same_price
 
         def _intraday_entry(time_id: int, asset_id: int) -> bool:
-            """该格建仓是否发生在盘中: 分钟策略的逐格价格覆盖 (entry_price) 有限,
-            或 minute_fill 细化可用。粗粒度: 只要有分钟数据即视为盘中 — 方向保守
-            (多计入峰值 → 早退出), 不会像漏计那样高估收益。"""
-            if matrix.entry_price is not None and bool(
+            """按收盘入场时，只有显式的分钟策略覆盖价代表盘中成交。"""
+            return matrix.entry_price is not None and bool(
                 np.isfinite(matrix.entry_price[time_id, asset_id])
-            ):
-                return True
-            return config.minute_fill and bool(minute_cache)
+            )
 
         def _can_buy(time_id: int, asset_id: int) -> tuple[bool, str]:
             if not matrix.tradable[time_id, asset_id]:
@@ -1814,7 +1824,7 @@ class LegacySimulator:
                         _count("buy_score_filter")
                         continue
                     candidates.append((asset, score))
-                candidates.sort(key=lambda item: item[1], reverse=True)
+                candidates.sort(key=lambda item: item[1], reverse=config.score_descending)
                 slots = max_positions - len(positions)
                 if slots <= 0:
                     execution_stats["buy_no_slot"] += len(candidates)
@@ -1885,7 +1895,7 @@ class LegacySimulator:
                             fill_price = entry_price / scale
                             if (
                                 matrix.price_scale is not None
-                                and not config.minute_fill
+                                and not config.refines_daily_fill("buy")
                                 and matrix.entry_price is None
                             ):
                                 # The daily matrix stores float32. Restore the exchange tick
@@ -1935,7 +1945,7 @@ class LegacySimulator:
             for asset_id, pos in positions.items():
                 high_price = float(matrix.high[time_id, asset_id])
                 # close_t 且收盘价成交的当日建仓: 当日 high 在建仓之前, 不进移动
-                # 止损峰值; 盘中成交 (override/minute_fill) 与 open 成交仍计入。
+                # 止损峰值; 显式分钟成交及次日开盘成交仍计入。
                 if _valid_price(high_price) and not (
                     config.entry_fill == "close_t"
                     and not _intraday_entry(time_id, asset_id)
@@ -2091,7 +2101,7 @@ class LegacySimulator:
         low_prices = panel["low"].to_numpy()
         close_prices = panel["close"].to_numpy()
         # 撮合价: 建仓/清仓各自独立选列。
-        entry_prices = open_prices if config.entry_fill == "open_t+1" else close_prices
+        entry_prices = open_prices if config.entry_fill in ("open_t", "open_t+1") else close_prices
         exit_prices = open_prices if config.exit_fill == "open_t+1" else close_prices
         has_volume = "volume" in panel.columns
         volumes = panel["volume"].fill_null(0).to_numpy() if has_volume else np.ones(n, dtype=float)
@@ -2173,7 +2183,7 @@ class LegacySimulator:
 
         def _refill_price(idx: int, side: str, daily_price: float) -> float:
             """分钟K精确成交价; 无数据则降级为 daily_price。"""
-            if not config.minute_fill or not minute_cache:
+            if not config.refines_daily_fill(side) or not minute_cache:
                 return daily_price
             sym = str(panel_symbols[idx])
             d_str = self._date_str(panel_dates[idx])
@@ -2513,7 +2523,7 @@ class LegacySimulator:
                 candidates.append((idx, sym, score))
             if not candidates:
                 return
-            candidates.sort(key=lambda x: x[2], reverse=True)
+            candidates.sort(key=lambda x: x[2], reverse=config.score_descending)
 
             slots = max_positions - len(positions)
             if slots <= 0:
@@ -2654,11 +2664,9 @@ class LegacySimulator:
                 if idx is not None:
                     hi = float(high_prices[idx])
                     # close_t 且收盘价成交的当日建仓: 当日 high 在建仓之前, 不进
-                    # 移动止损峰值; minute_fill 细化 (盘中成交) 仍计入。
-                    legacy_intraday_entry = config.minute_fill and bool(minute_cache)
+                    # 移动止损峰值。
                     if _valid_price(hi) and not (
                         config.entry_fill == "close_t"
-                        and not legacy_intraday_entry
                         and pos["entry_date"] == str(d_str)[:10]
                     ):
                         pos["max_high"] = max(float(pos.get("max_high", pos["entry_price"])), hi)
@@ -2843,6 +2851,7 @@ class LegacySimulator:
         samples = rng.choice(pnls, size=(eff_sims, n), replace=True)
         equity = np.cumprod(1.0 + samples, axis=1)
         peak = np.maximum.accumulate(equity, axis=1)
+        np.maximum(peak, 1.0, out=peak)
         dd = (equity - peak) / peak
         maxdds = dd.min(axis=1)
         return {
@@ -3030,9 +3039,9 @@ class LegacySimulator:
 
         equity_curve: list[dict] = []
         drawdown_curve: list[dict] = []
-        equity_values: list[float] = []
         equity = 1.0
         peak = 1.0
+        max_drawdown = 0.0
         daily_avg: list[float] = []
         for d_str in sorted(daily_returns.keys()):
             values = daily_returns[d_str]
@@ -3041,13 +3050,12 @@ class LegacySimulator:
             equity *= 1 + avg_ret
             peak = max(peak, equity)
             dd = (equity - peak) / peak if peak > 0 else 0.0
-            equity_value = round(float(equity), 4)
-            equity_values.append(equity_value)
+            max_drawdown = min(max_drawdown, dd)
             if options.include_curves:
                 equity_curve.append(
                     {
                         "date": d_str,
-                        "value": equity_value,
+                        "value": round(float(equity), 4),
                         "positions": len(values),
                     }
                 )
@@ -3059,11 +3067,7 @@ class LegacySimulator:
                 )
 
         statistics_started = time.perf_counter()
-        values = np.array(equity_values, dtype=float)
-        total_return = float(values[-1] - 1.0) if len(values) else 0.0
-        peaks = np.maximum.accumulate(values) if len(values) else np.array([])
-        drawdowns = values / peaks - 1 if len(values) else np.array([])
-        max_drawdown = float(drawdowns.min()) if len(drawdowns) else 0.0
+        total_return = equity - 1.0
         daily = np.array(daily_avg, dtype=float)
         # 样本标准差 (ddof=1), 与主流回测库惯例一致
         _std = float(np.std(daily, ddof=1)) if len(daily) > 1 else 0.0

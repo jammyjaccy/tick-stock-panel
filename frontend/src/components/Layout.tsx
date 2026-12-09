@@ -499,7 +499,7 @@ export function Layout() {
   // 数据同步状态轮询: 有活跃 job 时「数据」菜单项显示转圈。
   // 标签页隐藏时 TanStack 默认暂停轮询 — 转圈提示只在页面可见时有意义, 不再强制后台轮询
   const { data: pipelineJobs } = useQuery({
-    queryKey: QK.pipelineJobs,
+    queryKey: QK.pipelineJobsList(1),
     queryFn: () => api.pipelineJobs(1),
     refetchInterval: (query) => (query.state.data?.active_id ? 2000 : 15000),
   })
@@ -530,7 +530,7 @@ export function Layout() {
     refreshedMinuteJob.current = latestDataJob.id
     // 复用常驻的任务轮询, 离开数据页后补拉结束也会刷新; 取消/失败可能已写入部分数据。
     // 清掉列表增量游标，让下一次查询也能读回上次末根之前补入的早盘。
-    qc.resetQueries({ queryKey: QK.minuteBatch(), exact: true })
+    qc.resetQueries({ queryKey: QK.minuteBatch() })
     qc.invalidateQueries({ predicate: q => q.queryKey[0] !== QK.minuteBatch()[0] && MINUTE_DATA_QUERY_PREFIXES.has(String(q.queryKey[0])) })
     qc.invalidateQueries({ queryKey: QK.dataStatus })
   }, [latestDataJob?.id, latestDataJob?.status, qc])

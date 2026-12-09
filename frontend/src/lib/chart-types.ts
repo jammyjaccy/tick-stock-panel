@@ -77,9 +77,12 @@ export interface DailyChartProps {
   data: OHLC[]
   assetType?: 'stock' | 'etf' | 'index'
   markers?: ChartMarker[]
+  strategyDate?: string
   ranges?: ChartRange[]
   priceLines?: ChartPriceLine[]
   height?: number
+  /** 等待自定义副图评估期间在画布下方预留的像素高度（不拉伸主图） */
+  reservedBottomSpace?: number
   showMA?: boolean
   showInfoBar?: boolean
   showMarkers?: boolean
