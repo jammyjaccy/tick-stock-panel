@@ -2,9 +2,10 @@
 
 数据来源 (零新增数据源, 全部复用现有资产):
   - 全市场当日分钟K: data/kline_minute/date=X/part.parquet (全量分钟能力落盘,
-    MinuteRefreshService 盘中持续增量写入), 直读单日分区 4 列, 不走仓库层批量接口
+    MinuteRefreshService 盘中持续增量写入), 读单日分区 4 列并叠加仓库里尚未落盘的
+    盘中分钟 (pending), 不走仓库层批量接口
   - 盘中实时快照曲线: data/sector_live/date=X/part-HHMM.parquet (sector_live 服务
-    在实时行情每轮成功后逐分钟聚合), 当日分钟分区缺失时用它替代"回放上一交易日"
+    在实时行情每轮成功后逐分钟聚合), 分钟分区不可读时用它兜底, 避免"回放上一交易日"
   - 板块成分映射: rps_rotation._load_concept_map_df (概念/行业二选一, 600s 缓存)
   - 资金流向: 用户选择的扩展数据列 ("表id.列名", 运行时参数不写死),
     读该扩展表最新分区按板块聚合成分股数值
@@ -38,6 +39,7 @@ from typing import Any
 import polars as pl
 
 from app.market_time import cn_today, trading_minutes_elapsed_from_dt
+from app.repository.minute_mixin import read_minute_partition
 from app.services import sector_live
 from app.services.ext_data import ExtConfigStore
 from app.services.rps_rotation import _load_concept_map_df
@@ -165,22 +167,22 @@ def _prev_daily_close(data_dir: Path, target_date: str) -> pl.DataFrame | None:
     )
 
 
-def _minute_pcts(minute_dir: Path, target: str) -> tuple[pl.DataFrame | None, str, bool]:
+def _minute_pcts(minute_dir: Path, target: str, pending: pl.DataFrame | None = None) -> tuple[pl.DataFrame | None, str, bool]:
     """当日全市场分钟 → (_bare, _bucket, _pct[, amount]); 读取失败返回 (None, reason, False)。
 
     amount 列缺失 (旧 schema) 时走精简读取, has_amount=False 由上层降级活跃度。
     """
     path = minute_dir / f"date={target}" / "part.parquet"
+    cols = ["symbol", "datetime", "close"]
     try:
-        bars = pl.read_parquet(path, glob=False, columns=["symbol", "datetime", "close", "amount"])
-        has_amount = True
-    except Exception:
+        bars = read_minute_partition(path, [*cols, "amount"], pending)
+    except (OSError, pl.exceptions.PolarsError):
         try:
-            bars = pl.read_parquet(path, glob=False, columns=["symbol", "datetime", "close"])
-            has_amount = False
-        except Exception as exc:
+            bars = read_minute_partition(path, cols, pending)
+        except (OSError, pl.exceptions.PolarsError) as exc:
             logger.warning("sector_rotation read minute partition failed: %s", exc)
             return None, "minute_schema", False
+    has_amount = "amount" in bars.columns
     # close <= 0 / 非有限的分钟行无效: 作基准时 pct 为 inf, 作分子时是 -100% 假跌幅
     bars = bars.drop_nulls(subset=["datetime", "close"]).filter(
         pl.col("close").cast(pl.Float64).is_finite() & (pl.col("close") > 0)
@@ -428,7 +430,7 @@ def build_sector_rotation(
 
     data_dir: Path = repo.store.data_dir
     cache_key = (
-        kind, flow_field or "", top, bucket_minutes, tuple(series_names or ()),
+        data_dir, kind, flow_field or "", top, bucket_minutes, tuple(series_names or ()),
         exclude_effective, rows_limit, sort_by,
     )
     now = time.monotonic()
@@ -451,31 +453,37 @@ def build_sector_rotation(
 def _compute(repo, data_dir: Path, kind: str, flow_field: str | None, top: int, bucket_minutes: int, series_names: list[str] | None, exclude_sectors: tuple[str, ...], auto_rows: int, sort_by: str) -> dict:
     minute_dir = data_dir / "kline_minute"
     target = _latest_minute_partition(minute_dir)
-    today = cn_today().isoformat()
-
-    # 当日分钟分区存在时优先用它 (含成交额、从 9:30 起的完整曲线); 否则用实时
-    # 快照曲线补位 —— 没有它就只能回放上一交易日, 盘中毫无意义。
-    live = (
-        None if target == today
-        else sector_live.load_day(data_dir, kind, bucket_minutes=bucket_minutes)
-    )
-    if live is None and not target:
-        return {"status": "no_data", "reason": "minute_missing", "kind": kind}
+    pending = None
+    pending_minutes = getattr(repo, "get_pending_stock_minutes", None)
+    if pending_minutes is not None:
+        day = cn_today()
+        if target is None or target <= day.isoformat():
+            pending = pending_minutes(day)
+            if not pending.is_empty():
+                target = day.isoformat()
+    live = None
+    if not target:
+        # 没有任何分钟分区 (含仓库 pending) 时退到实时快照曲线, 否则盘中只能回放上一交易日
+        live = sector_live.load_day(data_dir, kind, bucket_minutes=bucket_minutes)
+        if live is None:
+            return {"status": "no_data", "reason": "minute_missing", "kind": kind}
 
     map_df, member_count = _load_concept_map_df(repo, kind)
     if map_df.is_empty() or member_count == 0:
         return {"status": "no_data", "reason": "members_missing", "date": target or (live or {}).get("date"), "kind": kind}
 
-    member_df = map_df.rename({"_sym_up": "_bare", kind: "_member"})
     pcts = None
+    basis = "minute_missing"
+    has_amount = False
     if live is None:
-        pcts, basis, has_amount = _minute_pcts(minute_dir, target)
+        pcts, basis, has_amount = _minute_pcts(minute_dir, target, pending)
         if pcts is None:
             # 当日分钟分区不可读 (残缺/写坏) 时再试实时快照; 仍无则按原口径 fail-closed
             live = sector_live.load_day(data_dir, kind, bucket_minutes=bucket_minutes)
             if live is None:
                 return {"status": "no_data", "reason": basis, "date": target, "kind": kind}
 
+    member_df = map_df.rename({"_sym_up": "_bare", kind: "_member"})
     if live is not None:
         target = live["date"]
         by_sector = live["by_sector"]

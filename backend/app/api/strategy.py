@@ -225,6 +225,8 @@ def _strategy_detail(
         # 风控字段与 stop_loss 同口径: 用户保存的 override 优先, 否则回退策略定义值。
         # 否则策略设置里保存的止盈/移动止损不会回显, 回测页也无法继承。
         "take_profit": overrides.get("take_profit", getattr(s, "take_profit", None)) if overrides else getattr(s, "take_profit", None),
+        "hold_limit_up": bool(overrides.get("hold_limit_up", getattr(s, "hold_limit_up", False))) if overrides else bool(getattr(s, "hold_limit_up", False)),
+        "take_profit_mode": (overrides.get("take_profit_mode", getattr(s, "take_profit_mode", "intraday")) if overrides else getattr(s, "take_profit_mode", "intraday")) or "intraday",
         "trailing_stop": overrides.get("trailing_stop", getattr(s, "trailing_stop", None)) if overrides else getattr(s, "trailing_stop", None),
         "trailing_take_profit_activate": overrides.get("trailing_take_profit_activate", getattr(s, "trailing_take_profit_activate", None)) if overrides else getattr(s, "trailing_take_profit_activate", None),
         "trailing_take_profit_drawdown": overrides.get("trailing_take_profit_drawdown", getattr(s, "trailing_take_profit_drawdown", None)) if overrides else getattr(s, "trailing_take_profit_drawdown", None),
@@ -571,6 +573,11 @@ def _validate_scoring_config(overrides: dict) -> None:
             raise HTTPException(status_code=400, detail=f"评分因子 {invalid[0]} 的方向无效")
     if "scoring_replace" in overrides and not isinstance(overrides["scoring_replace"], bool):
         raise HTTPException(status_code=400, detail="scoring_replace 必须是布尔值")
+    if overrides.get("hold_limit_up") is not None and not isinstance(overrides["hold_limit_up"], bool):
+        raise HTTPException(status_code=400, detail="hold_limit_up 必须是布尔值")
+    tp_mode = overrides.get("take_profit_mode")
+    if tp_mode is not None and tp_mode not in ("intraday", "close"):
+        raise HTTPException(status_code=400, detail="take_profit_mode 仅支持 intraday / close")
 
 
 def _strip_defaults(strategy_id: str, overrides: dict, engine) -> dict:
