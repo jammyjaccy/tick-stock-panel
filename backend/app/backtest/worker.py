@@ -162,13 +162,9 @@ def _rss_bytes() -> int:
 
 
 def _strategy_dirs(data_dir: Path) -> list[Path]:
-    app_dir = Path(__file__).resolve().parents[1]
-    return [
-        app_dir / "strategy" / "research",
-        data_dir / "strategies" / "custom",
-        data_dir / "strategies" / "ai",
-        data_dir / "strategies" / "composite",
-    ]
+    from app.strategy_library import strategy_dirs
+
+    return strategy_dirs(data_dir)
 
 
 def _decode_backtest_config(payload: dict[str, Any]):
@@ -218,6 +214,8 @@ def encode_backtest_config(config) -> dict[str, Any]:
         payload["entry_filters"] = filters.model_dump()
     if payload.get("filter_data_version") is None:
         payload.pop("filter_data_version", None)
+    if payload.get("entry_execution") is None:
+        payload.pop("entry_execution", None)
     return payload
 
 

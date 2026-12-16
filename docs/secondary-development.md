@@ -388,6 +388,16 @@ async def query_status() -> list[dict]:
 
 返回值为完整消息列表，保留 `assistant.tool_calls`、`tool_call_id` 与工具返回值；最后一条消息不保证是正文（轮次预算用尽时可能停在工具结果），调用方须检查是否得到最终答案。`supports_ai_tools` 只描述当前适配器的协议能力，模型或 CLI 不兼容时仍会明确报错。工具实际执行始终交给注入的回调；该接口不会替扩展授权动作，也不会自动发布策略或把无效工具响应当成成功。
 
+### 4.6 源码部署使用独立的本机策略库
+
+默认不加载外部代码。源码部署可将 `TSP_STRATEGY_LIBRARY` 指向项目目录以外、由当前用户独占维护的绝对路径。设为空字符串可显式关闭。也可使用 `app.strategy_library.library_config()` 返回的当前工作区专属配置文件，内容为只含 `root` 字段的 JSON 对象。配置应保存在用户配置目录，权限设为仅本人读写。
+
+- `data/strategies/custom/` 中的策略沿用原有安全检查和策略 ID。行情、用户参数和运行记录仍由 TSP 管理。主进程和回测子进程共用目录解析函数。
+- `backend/app/custom/` 使用后端扩展约定。它有完整的 Python 权限，仅放本人审查过的代码。禁止将下载或导入目录指定为策略库。可选的 `_strategy_provider.py` 属于本机源码适配接口，不能通过上传接口安装。修改扩展需重启进程。
+- 本机策略的源码下载与策略包导出关闭。包含这类子策略的组合也不能导出。个人配置备份和历史回测仍属于本机数据。
+- 运行 `python3 scripts/check_distribution.py --sources frontend/dist` 检查源码与已构建的静态资源。也可传入待发布的 ZIP 或 wheel。构建机可通过 `TSP_DISTRIBUTION_RULES` 指定独立的保护规则文件。使用工作区配置时，检查器还会读取库根目录的 `protection.json`。规则包含 `tokens`、`paths`、`blobs` 三个数组，分别保存敏感标记、路径和 Git 对象指纹。规则和本机策略库都不能加入版本控制或镜像。
+- 桌面打包阶段关闭外部发现，并检查实际模块来源。未配置本机规则的全新构建机仅检查目录边界、链接与压缩包结构。发布前在持有保护规则的机器上再检查一次。
+
 ## 5. 直接修改源码
 
 扩展点不是限制。核心流程必须变化时允许直接修改源码，但要把升级成本显式管理。
@@ -438,11 +448,11 @@ TSP 现有外置数据源继续使用 `plugin.yaml` 和原有 Provider 接口。
 
 独立回测通过 `tivelo-backtest` 接收准备好的数据和策略。接入前复权或后复权时，应明确数据价格口径、因子和锚点，并用固定样本核对回测结果。
 
-当前源码锁定 Tivelo Backtest 0.1.0a7。分钟回测使用 `tivelo_backtest.legacy.minute_strategy.run_minute_backtest`。TSP 提供逐日行情、选股回调、市场规则和证据记录。引擎控制历史窗口、确认成交、执行仓位或全量模拟。动态复权把同一个已授权的价格视图传给引擎，盘中使用原价，历史价格按交易日换算。
+当前源码锁定 Tivelo Backtest 0.1.0a8。分钟回测使用 `tivelo_backtest.legacy.minute_strategy.run_minute_backtest`。TSP 提供逐日行情、选股回调、市场规则、限价参数和证据记录。引擎控制历史窗口、确认成交、执行仓位或全量模拟。动态复权把同一个已授权的价格视图传给引擎，盘中使用原价，历史价格按交易日换算。
 
-本地联合开发时，用与 TSP 后端相同的平台和 Python 版本构建引擎 wheel。在 `backend` 目录同步依赖，再用 `uv pip install --no-deps --python .venv <wheel 路径>` 安装本机构建，执行 `uv pip check --python .venv` 检查依赖。运行时使用 `uv run --no-sync`，避免覆盖本机构建。通过回测报告中的 `runtime.tivelo_backtest` 核对实际版本。TSP 运行时不依赖引擎源码目录。
+本地联合开发时，使用与 TSP 后端操作系统和处理器架构匹配的引擎 wheel。标准 CPython 3.11 至 3.14 可复用同一份 `cp311-abi3` 安装包。在 `backend` 目录同步依赖，再用 `uv pip install --no-deps --python .venv <wheel 路径>` 安装本机构建，执行 `uv pip check --python .venv` 检查依赖。运行时使用 `uv run --no-sync`，避免覆盖本机构建。通过回测报告中的 `runtime.tivelo_backtest` 核对实际版本。TSP 运行时不依赖引擎源码目录。
 
-若旧锁文件只包含 `cp311` 和 `cp312` 安装包，标准 CPython 3.13 联调需先执行 `uv sync --frozen --inexact --python 3.13 --no-install-package tivelo-backtest`，再按上文安装对应的 `cp313` wheel。使用已发布版本时直接按[部署指南](deployment.md)同步。
+使用已发布版本时，按[部署指南](deployment.md)同步。新增 Python 版本支持时，先验证引擎安装包、后端依赖和回测，再调整 `requires-python`、启动器支持范围和持续集成测试。
 
 从工作台的管理会话提交引擎研究任务时，AI 可先读取 `GET /api/engine-jobs/schema`，再调用 `POST /api/engine-jobs/preview` 检查输入，最后通过 `POST /api/engine-jobs` 提交。任务状态和结果通过相同前缀的任务接口读取。归档研究通过价格视图指定口径，使用已授权的动态复权视图时须提供匹配的归档和快照。[引擎研究使用说明](engine-platform/workbench-research-jobs.md#使用现有归档切换价格口径)
 
